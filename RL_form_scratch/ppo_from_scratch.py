@@ -1,6 +1,17 @@
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModel,
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+)
+import random
+from typing import Optional, Union, Tuple
+import torch.nn.functional as F
+from torch.utils.tensorboard import SummaryWriter
+from dataclasses import dataclass
 
 # Dataset
 class PPODataset(Dataset):
@@ -104,4 +115,91 @@ def GAE(values, rewards, gamma, lambd, action_mask=None):
     returns = advantages + values
     
     return advantages.detach(), returns
+
+def compute_rewards(kl,r,action_mask,beta,clip_reward_value):
+    '''
+    kl	每个 token 的 KL 散度估计值
+    r	Reward Model 给整条 Response 的奖励
+    action_mask	标记哪些 token 是有效动作
+    beta	KL 惩罚系数
+    clip_reward_value	奖励裁剪的最大绝对值
+    '''
+    kl_divergence_estimate = -beta * kl
+    rewards = kl_divergence_estimate
+    ends = action_mask.sum(1)
+    if not isinstance(clip_reward_value, torch.Tensor):
+        clip_reward_value = torch.tensor(clip_reward_value).to(r.device)
+    
+    reward_clip = torch.clamp(r, -clip_reward_value, clip_reward_value)
+    batch_size = r.size(0)
+    for j in range(batch_size):
+        rewards[j, :ends[j]][-1] += reward_clip[j, 0]
         
+    return rewards
+
+class ExperienceBuffer:
+    def __init__(self, limit):
+        self.limit = limit # 最大存储经验数量 如 limit=1024, 代表最多存储1024条采样经验
+        self.buffer = [] # 存储经验的列表
+    
+    def append(self, experiences):
+        batch = [{} for _ in range(len(experiences))]
+        keys = (
+            "seqs",
+            "action_log_probs",
+            "values",
+            "returns",
+            "advantages",
+            "attention_mask",
+            "action_mask",
+            "num_actions"
+        )
+        for key in keys:
+            for i, experience in enumerate(experiences):
+                value = getattr(experience, key)
+                batch[i][key] = value
+
+        self.buffer.extend(batch)
+        if len(self.buffer) >= self.limit:
+            self.buffer = self.buffer[len(self.buffer) - self.limit:]
+            # 假设最大容量为 5，原本已经存了 4 条经验，现在又加入 3 条，会删除最早的两条经验
+        
+    def get_batches(self, batch_size):
+        return random.sample(self.buffer, batch_size)
+    
+    def clear(self):
+        self.buffer = []
+        
+    def __len__(self):
+        return len(self.buffer)
+    
+    def __getitem__(self, index):
+        return self.buffer[index]
+    
+@dataclass
+class Experience:
+    
+    seqs: torch.Tensor
+    action_log_probs: torch.Tensor
+    values: torch.Tensor
+    returns: Optional[torch.Tensor]
+    advantages: Optional[torch.Tensor]
+    attention_mask: Optional[torch.LongTensor]
+    action_mask: Optional[torch.BoolTensor]
+    reward: torch.Tensor
+    response_length: torch.Tensor
+    total_length: torch.Tensor
+    num_actions: Union[int, torch.Tensor]
+    kl: Optional[torch.Tensor] = None
+
+@dataclass
+class Samples:
+    
+    seqs: torch.Tensor
+    attention_mask: Optional[torch.LongTensor]
+    action_mask: Optional[torch.BoolTensor]
+    num_actions: Union[int, torch.Tensor]
+    packed_seq_lens: Optional[torch.Tensor]
+    response_length: torch.Tensor
+    total_length: torch.Tensor
+    
