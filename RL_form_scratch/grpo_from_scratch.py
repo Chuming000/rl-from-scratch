@@ -20,7 +20,7 @@ from reward_func import *
 import glob
 import os
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "2"
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "2")
 
 
 def load_data(data_path):
@@ -60,14 +60,14 @@ class GSM8KDataset(Dataset):
     
 @dataclass
 class Samples:
-    prompt_resposnes_ids: torch.Tensor
-    resposne_ids: torch.Tensor
+    prompt_response_ids: torch.Tensor
+    response_ids: torch.Tensor
     prompt: Any
     answer: Any
     attention_mask: Optional[torch.LongTensor]
     action_mask: Optional[torch.BoolTensor]
     num_actions: Union[int, torch.Tensor]
-    resposne_length: int
+    response_length: int
 
 class GRPOArguments:
     
@@ -163,6 +163,7 @@ class GRPOTrainer:
         # # TODO ============================================================================================= # #
         
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.args.lr)
+        self.writer = None  # 由调用方注入 SummaryWriter，缺省不记录
         self.train_dataset = train_dataset
         self.eval_dataset = eval_dataset
 
@@ -181,6 +182,9 @@ class GRPOTrainer:
     """
     def get_tokenizer(self, tokenizer):
         tokenizer.padding_side = "left"
+        # Qwen 系列默认没有 pad_token，padding="max_length" 会直接报错
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token = tokenizer.eos_token
         return tokenizer
 
     def generate_samples(self, inputs):
@@ -388,7 +392,7 @@ class GRPOTrainer:
             batch_attention_mask.append(attention_mask)
             batch_action_mask.append(action_mask)
         
-            with torch.no_grad:
+            with torch.no_grad():
                 # 计算策略模型输出token的概率
                 old_action_log_probs = self.get_action_log_probs(self.model, prompt_response_ids, attention_mask, num_actions)
                 batch_old_action_log_probs.append(old_action_log_probs)
@@ -478,7 +482,8 @@ class GRPOTrainer:
             # scaler.step(optimizer)
             # scaler.update()
 
-            writer.add_scalar("grpo_loss", loss.item(), self.update_steps)
+            if getattr(self, "writer", None) is not None:
+                self.writer.add_scalar("grpo_loss", loss.item(), self.update_steps)
             print(
                 f"step: {self.update_steps}/{self.global_steps}  grpo_loss: {loss.item():.8f}"
             )
@@ -496,7 +501,7 @@ class GRPOTrainer:
                 self.train_dataset, batch_size=self.args.batch_size, shuffle=True
             )
             for idx, batch in enumerate(dataloader):
-                inputs = self.generate_experiences(batch)
+                inputs = self.generate_experience(batch)
                 self.input_buffer[idx % self.args.gradient_accumulation_steps] = inputs
                 if (idx + 1) % self.args.gradient_accumulation_steps == 0:
                     for _ in range(self.args.num_iterations):
@@ -524,7 +529,7 @@ class GRPOTrainer:
 if __name__ == "__main__":
     import os
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = "2"
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "2")
 
     SYSTEM_PROMPT = """
 按照如下格式回答问题：
